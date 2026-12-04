@@ -67,7 +67,8 @@
     getAppCurrentVersion,
     getAutoCheckUpdatePref,
     setAutoCheckUpdatePref,
-    downloadAndInstallUpdate,
+    downloadUpdate,
+    installAndRestartUpdate,
     restartApp,
     type VersionCheckResult,
   } from "../lib/updater";
@@ -113,7 +114,7 @@
     updateError = null;
     updateProgress = 0;
     try {
-      await downloadAndInstallUpdate(updateResult.updateHandle, (downloaded, total) => {
+      await downloadUpdate(updateResult.updateHandle, (downloaded, total) => {
         if (total && total > 0) {
           updateProgress = Math.min(100, Math.round((downloaded / total) * 100));
         } else {
@@ -123,7 +124,7 @@
       updateProgress = 100;
       updateReadyToRestart = true;
     } catch (err: any) {
-      console.error("[Updater] 下載安裝失敗:", err);
+      console.error("[Updater] 下載更新失敗:", err);
       updateError = err?.message || "下載更新失敗，請稍後重試。";
     } finally {
       isInstallingUpdate = false;
@@ -131,11 +132,16 @@
   }
 
   async function handleRelaunchApp() {
+    updateError = null;
     try {
-      await restartApp();
+      if (updateResult?.updateHandle) {
+        await installAndRestartUpdate(updateResult.updateHandle);
+      } else {
+        await restartApp();
+      }
     } catch (err: any) {
-      console.error("[Updater] 重啟應用程式失敗:", err);
-      updateError = "重啟應用程式失敗，請手動關閉並重啟竹風。";
+      console.error("[Updater] 安裝或重啟應用程式失敗:", err);
+      updateError = "安裝或重啟應用程式失敗，請手動關閉並重啟竹風。";
     }
   }
 
@@ -167,6 +173,7 @@
     backupIntervalMinutes?: number;
     enablePeriodicBackup?: boolean;
     activeTab?: ModalTab;
+    availableUpdateTag?: string | null;
     onTabChange?: (
       tab: "refine" | "keys" | "keybindings" | "onedrive" | "layout" | "system",
     ) => void;
@@ -224,6 +231,7 @@
     autoOneDriveBackup = false,
     enablePeriodicBackup = true,
     activeTab = "keys" as ModalTab,
+    availableUpdateTag = null,
     onTabChange,
     onClose,
     onRefine,
@@ -448,6 +456,9 @@
     }
     if (tab === "system") {
       loadSystemIntegration();
+      if (availableUpdateTag && !updateResult && !isCheckingUpdates) {
+        handleCheckUpdates();
+      }
     }
   }
 
@@ -504,6 +515,9 @@
         scanOneDrive();
       } else if (activeTab === "system") {
         loadSystemIntegration();
+        if (availableUpdateTag && !updateResult && !isCheckingUpdates) {
+          handleCheckUpdates();
+        }
       }
     }
     if (!isOpen && prevIsOpen) {
@@ -786,24 +800,35 @@
       if (e.key === "Escape") onClose();
     }}
   >
-    <!-- 頂部導航列：精簡膠囊分頁 -->
+    <!-- 頂部導航列：雙層結構避免空間不足擠壓標題或縮成符號 -->
     <header class="modal-header">
-      <div class="header-left">
-        <span class="brand-glyph">⚙</span>
-        <span class="engine-title">
-          {activeTab === "onedrive"
-            ? "雲端備份中樞"
-            : activeTab === "keybindings"
-              ? "按鍵與編輯偏好"
-              : activeTab === "layout"
-                ? "版面配置偏好"
-                : activeTab === "system"
-                  ? "跨平台系統整合"
-                  : "API 金鑰與推論核心"}
-        </span>
+      <div class="header-top-row">
+        <div class="header-left">
+          <span class="brand-glyph">⚙</span>
+          <span class="engine-title">
+            {activeTab === "onedrive"
+              ? "雲端備份中樞"
+              : activeTab === "keybindings"
+                ? "按鍵與編輯偏好"
+                : activeTab === "layout"
+                  ? "版面配置偏好"
+                  : activeTab === "system"
+                    ? "跨平台系統整合與軟體更新"
+                    : "API 金鑰與推論核心"}
+          </span>
+        </div>
+
+        <button
+          type="button"
+          class="esc-btn"
+          onclick={onClose}
+          title="關閉 (ESC)"
+        >
+          ✕
+        </button>
       </div>
 
-      <div class="header-nav">
+      <nav class="header-nav" aria-label="設定分類">
         <button
           type="button"
           class="tab-pill {activeTab === 'keys' || activeTab === 'settings'
@@ -838,18 +863,16 @@
           type="button"
           class="tab-pill {activeTab === 'system' ? 'active' : ''}"
           onclick={() => setTab("system")}
+          title={availableUpdateTag || updateResult?.hasUpdate
+            ? `發現新版本 ${availableUpdateTag || updateResult?.latestVersion}，點擊檢視更新`
+            : "系統整合與軟體更新"}
         >
-          🖥️ 系統整合
+          <span>🖥️ 系統整合</span>
+          {#if availableUpdateTag || updateResult?.hasUpdate}
+            <span class="tab-update-dot" aria-label="有可用更新"></span>
+          {/if}
         </button>
-        <button
-          type="button"
-          class="esc-btn"
-          onclick={onClose}
-          title="關閉 (ESC)"
-        >
-          ✕
-        </button>
-      </div>
+      </nav>
     </header>
 
     {#if errorMsg}
@@ -1650,7 +1673,14 @@
 
         <!-- 軟體版本與自動更新中樞 -->
         <div class="form-group" style="margin-top: 18px;">
-          <span class="form-label">竹風版本與軟體更新</span>
+          <span class="form-label" style="display: flex; align-items: center; gap: 8px;">
+            <span>竹風版本與軟體更新</span>
+            {#if availableUpdateTag || updateResult?.hasUpdate}
+              <span class="status-pill active" style="font-size: 10.5px;">
+                有新版本 {updateResult?.latestVersion || availableUpdateTag}
+              </span>
+            {/if}
+          </span>
           <div class="system-integration-card">
             <div class="integration-row" style="border-bottom: 1px solid rgba(100, 86, 66, 0.2); padding-bottom: 12px; margin-bottom: 12px;">
               <div class="integration-info">
@@ -1658,7 +1688,7 @@
                   啟動時自動檢查新版本
                 </div>
                 <div class="integration-desc">
-                  應用程式啟動時於背景輕量檢查 GitHub Release，並於狀態列顯示新版提醒。
+                  應用程式啟動時於背景輕量檢查 GitHub Release，並於狀態列與系統整合分頁顯示提醒。
                 </div>
               </div>
               <label class="switch-toggle-label">
@@ -1683,11 +1713,11 @@
                   {#if updateError}
                     <span style="color: #fb4934;">⚠️ {updateError}</span>
                   {:else if updateReadyToRestart}
-                    <span style="color: #b8bb26;">✨ 新版本已就緒！重啟後即可套用。</span>
+                    <span style="color: #b8bb26;">✨ 新版本已下載完成！安裝將會關閉並重啟竹風，是否立即安裝？</span>
                   {:else if isInstallingUpdate}
-                    <span style="color: #fabd2f;">正在下載更新... {updateProgress !== null ? `${updateProgress}%` : ''}</span>
+                    <span style="color: #fabd2f;">正在下載更新檔... {updateProgress !== null ? `${updateProgress}%` : ''}</span>
                   {:else if updateResult?.hasUpdate}
-                    <span>{updateResult.releaseNotes.slice(0, 120)}...</span>
+                    <span>{updateResult.releaseNotes.slice(0, 120)}{updateResult.releaseNotes.length > 120 ? '...' : ''}</span>
                   {:else if updateResult && !updateResult.hasUpdate}
                     <span style="color: #b8bb26;">✓ 目前已是最新版本</span>
                   {:else}
@@ -1696,14 +1726,21 @@
                 </div>
               </div>
 
-              <div style="display: flex; gap: 8px; align-items: center;">
+              <div style="display: flex; gap: 8px; align-items: center; flex-shrink: 0;">
                 {#if updateReadyToRestart}
+                  <button
+                    type="button"
+                    class="context-menu-toggle-btn"
+                    onclick={onClose}
+                  >
+                    稍後再說
+                  </button>
                   <button
                     type="button"
                     class="context-menu-toggle-btn enabled"
                     onclick={handleRelaunchApp}
                   >
-                    ⚡ 立即重啟套用
+                    ⚡ 立即安裝並重啟
                   </button>
                 {:else if updateResult?.hasUpdate && updateResult.updateHandle}
                   <button
@@ -1715,7 +1752,7 @@
                     {#if isInstallingUpdate}
                       下載中 {updateProgress !== null ? `${updateProgress}%` : ''}...
                     {:else}
-                      📥 下載並更新
+                      📥 下載更新檔
                     {/if}
                   </button>
                 {:else if updateResult?.hasUpdate && !updateResult.updateHandle}
@@ -1816,25 +1853,33 @@
   }
 
   .modal-header {
-    height: 56px;
-    padding: 0 20px;
+    padding: 12px 20px 10px;
     display: flex;
-    align-items: center;
-    justify-content: space-between;
+    flex-direction: column;
+    gap: 10px;
     background: rgba(16, 18, 17, 0.9);
     border-bottom: 1px solid rgba(100, 86, 66, 0.25);
     flex-shrink: 0;
+  }
+
+  .header-top-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
   }
 
   .header-left {
     display: flex;
     align-items: center;
     gap: 10px;
+    min-width: 0;
   }
 
   .brand-glyph {
     font-size: 16px;
     color: #fabd2f;
+    flex-shrink: 0;
   }
 
   .engine-title {
@@ -1842,15 +1887,22 @@
     font-weight: 600;
     color: #ebdbb2;
     letter-spacing: 0.03em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .header-nav {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 6px;
   }
 
   .tab-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     padding: 6px 12px;
     border-radius: 6px;
     background: transparent;
@@ -1860,6 +1912,15 @@
     cursor: pointer;
     white-space: nowrap;
     transition: all 0.14s ease;
+  }
+
+  .tab-update-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #b8bb26;
+    box-shadow: 0 0 6px rgba(184, 187, 38, 0.8);
+    flex-shrink: 0;
   }
 
   .tab-pill:hover {

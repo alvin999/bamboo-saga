@@ -1930,6 +1930,7 @@
   <AiModal 
     isOpen={isAiModalOpen}
     activeTab={aiModalTab}
+    availableUpdateTag={newAppVersionTag}
     onTabChange={(tab) => (aiModalTab = tab)}
     selectedModel={appState.selectedAiModel}
     selectedModelId={appState.selectedAiModelId}

@@ -153,16 +153,16 @@ export async function checkForAppUpdates(): Promise<VersionCheckResult> {
 export type DownloadProgressCallback = (downloaded: number, total: number | null) => void;
 
 /**
- * 下載並安裝更新檔，支援即時進度監聽
+ * 僅下載更新檔（不立即安裝或重啟），支援即時進度監聽
  */
-export async function downloadAndInstallUpdate(
+export async function downloadUpdate(
   updateHandle: Update,
   onProgress?: DownloadProgressCallback,
 ): Promise<void> {
   let downloadedBytes = 0;
   let totalBytes: number | null = null;
 
-  await updateHandle.downloadAndInstall((event) => {
+  await updateHandle.download((event) => {
     switch (event.event) {
       case 'Started':
         totalBytes = event.data.contentLength ?? null;
@@ -177,6 +177,28 @@ export async function downloadAndInstallUpdate(
         break;
     }
   });
+}
+
+/**
+ * 安裝已下載的更新檔並重啟應用程式（Windows 由安裝程式自動關閉並重啟；macOS/Linux 接續執行 relaunch）
+ */
+export async function installAndRestartUpdate(updateHandle: Update): Promise<void> {
+  await updateHandle.install();
+  const isWindows = typeof navigator !== 'undefined' && /windows/i.test(navigator.userAgent);
+  if (!isWindows) {
+    await relaunch();
+  }
+}
+
+/**
+ * 下載並安裝更新檔，支援即時進度監聽
+ */
+export async function downloadAndInstallUpdate(
+  updateHandle: Update,
+  onProgress?: DownloadProgressCallback,
+): Promise<void> {
+  await downloadUpdate(updateHandle, onProgress);
+  await installAndRestartUpdate(updateHandle);
 }
 
 /**
