@@ -52,6 +52,29 @@ export async function scanVaultFolder(folderPath: string): Promise<VaultFileEntr
 }
 
 /**
+ * 局部掃描指定子資料夾（用於瀏覽器展開超過初始掃描深度的目錄）
+ */
+export async function scanVaultSubfolder(
+  folderPath: string,
+  caveRootPath?: string
+): Promise<VaultFileEntry[]> {
+  if (isTauriEnvironment()) {
+    try {
+      const list = await invoke<VaultFileEntry[]>('scan_vault_subfolder', {
+        folderPath,
+        caveRootPath: caveRootPath || null,
+      });
+      return list;
+    } catch (err) {
+      console.error('[fsBridge] scan_vault_subfolder failed:', err);
+      throw err;
+    }
+  }
+
+  return [];
+}
+
+/**
  * 跨洞天背景批次掃描本機實體檔案清單（具備母子資料夾去重優化與非同步並行執行）
  */
 export async function scanMultipleVaultFolders(

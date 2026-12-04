@@ -28,6 +28,7 @@
   import { 
     pickVaultFolder, 
     scanVaultFolder, 
+    scanVaultSubfolder,
     scanMultipleVaultFolders,
     readVaultFile, 
     writeVaultFile,
@@ -210,6 +211,7 @@
     const allScanned = Object.values(cavesFileCache).flat();
     const sourceFiles = allScanned.length > 0 ? allScanned : vaultFiles;
     for (const f of sourceFiles) {
+      if (f.is_truncated_dir) continue;
       if (f.name && !seen.has(f.name)) {
         seen.add(f.name);
         list.push({ title: f.name, filePath: f.path });
@@ -242,6 +244,7 @@
     const allScanned = Object.values(cavesFileCache).flat();
     const sourceFiles = allScanned.length > 0 ? allScanned : vaultFiles;
     const matchedFile = sourceFiles.find((f: VaultFileEntry) => {
+      if (f.is_truncated_dir) return false;
       const fileName = f.name.trim();
       const fileNameNoExt = fileName.replace(/\.(md|txt)$/i, '');
       return fileName === cleanTarget || fileNameNoExt === cleanTargetNoExt;
@@ -709,6 +712,67 @@
       console.error('[App] Failed to scan vault folder:', err);
     } finally {
       isScanningFolder = false;
+    }
+  }
+
+  function mergeVaultEntries(
+    existing: VaultFileEntry[],
+    incoming: VaultFileEntry[],
+    loadedFolderPath: string
+  ): VaultFileEntry[] {
+    const normLoaded = loadedFolderPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    const mergedMap = new Map<string, VaultFileEntry>();
+
+    for (const item of existing) {
+      const normItem = item.path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+      if (item.is_truncated_dir && normItem === normLoaded) {
+        continue;
+      }
+      mergedMap.set(normItem, item);
+    }
+
+    for (const item of incoming) {
+      const normItem = item.path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+      mergedMap.set(normItem, item);
+    }
+
+    return Array.from(mergedMap.values()).sort((a, b) => (b.modified || 0) - (a.modified || 0));
+  }
+
+  async function handleLoadSubfolder(folderPath: string, caveRootPath?: string) {
+    if (!folderPath) return;
+    try {
+      const targetRoot = caveRootPath || appState.vaultFolderPath || undefined;
+      const subItems = await scanVaultSubfolder(folderPath, targetRoot);
+
+      if (Object.keys(cavesFileCache).length > 0) {
+        const nextCache: Record<string, VaultFileEntry[]> = { ...cavesFileCache };
+        let updated = false;
+        const normFolder = folderPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+
+        for (const [rootKey, list] of Object.entries(nextCache)) {
+          const normRoot = rootKey.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+          if (normFolder === normRoot || normFolder.startsWith(`${normRoot}/`)) {
+            nextCache[rootKey] = mergeVaultEntries(list, subItems, folderPath);
+            updated = true;
+          }
+        }
+
+        if (updated) {
+          cavesFileCache = nextCache;
+          saveCavesCache(nextCache);
+        }
+      }
+
+      if (appState.vaultFolderPath) {
+        const normVault = appState.vaultFolderPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+        const normFolder = folderPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+        if (normFolder === normVault || normFolder.startsWith(`${normVault}/`)) {
+          vaultFiles = mergeVaultEntries(vaultFiles, subItems, folderPath);
+        }
+      }
+    } catch (err) {
+      console.warn('[App] 動態載入深層資料夾失敗：', err);
     }
   }
 
@@ -1826,6 +1890,7 @@
     onRemoveRecentFolder={handleRemoveRecentFolder}
     onRefreshFolder={() => appState.vaultFolderPath && refreshVaultFiles(appState.vaultFolderPath)}
     onRefreshAllCaves={(force) => refreshAllCaves(undefined, force)}
+    onLoadSubfolder={handleLoadSubfolder}
     onOpenVaultFile={handleOpenVaultFile}
     onOpenFuzzyModal={(mode) => {
       fuzzyInitialMode = mode || 'fuzzy';

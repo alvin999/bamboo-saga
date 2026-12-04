@@ -54,6 +54,7 @@ export interface VaultTreeNode {
   cavePath?: string;
   isOpened?: boolean;
   isAiRecommended?: boolean;
+  needsDynamicLoad?: boolean;
 }
 
 export interface RecentFolderRecord {
@@ -80,6 +81,7 @@ export interface VaultFileEntry {
   modified: number;
   preview: string;
   extension: string;
+  is_truncated_dir?: boolean;
 }
 
 export interface VimKeyOverrides {

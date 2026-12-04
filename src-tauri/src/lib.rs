@@ -47,7 +47,15 @@ pub struct VaultFileItem {
     pub modified: u64,
     pub preview: String,
     pub extension: String,
+    #[serde(default)]
+    pub is_truncated_dir: bool,
 }
+
+const DEFAULT_INITIAL_MAX_DEPTH: usize = 6;
+const DRIVE_ROOT_INITIAL_MAX_DEPTH: usize = 4;
+const SUBFOLDER_EXPAND_MAX_DEPTH: usize = 3;
+const INITIAL_SCAN_MAX_FILES: usize = 20_000;
+const SUBFOLDER_SCAN_MAX_FILES: usize = 5_000;
 
 const IGNORED_DIRS: &[&str] = &[
     ".git",
@@ -61,6 +69,18 @@ const IGNORED_DIRS: &[&str] = &[
     ".gemini",
     "__pycache__",
     ".cargo",
+    // Windows 系統與大型軟體目錄（以不分大小寫方式比對）
+    "$recycle.bin",
+    "system volume information",
+    "windows",
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "appdata",
+    "recovery",
+    "perflogs",
+    "onedrivetemp",
+    "msocache",
 ];
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
@@ -68,14 +88,52 @@ const ALLOWED_EXTENSIONS: &[&str] = &[
     "toml", "sh", "ps1", "log", "csv", "xml", "ini", "conf",
 ];
 
+fn is_ignored_dir_name(file_name: &str) -> bool {
+    file_name.starts_with('.')
+        || IGNORED_DIRS
+            .iter()
+            .any(|ignored| ignored.eq_ignore_ascii_case(file_name))
+}
+
+/// 判斷是否為磁碟機根目錄（例如 "C:/"、"D:" 或 "/"），用於自動套用較淺的初始掃描深度
+fn is_drive_root_path(path: &Path) -> bool {
+    let norm = normalize_path_str(&path.to_string_lossy());
+    if norm.is_empty() {
+        return true;
+    }
+    norm.len() == 2 && norm.as_bytes()[0].is_ascii_alphabetic() && norm.ends_with(':')
+}
+
+fn resolve_initial_max_depth(path: &Path) -> usize {
+    if is_drive_root_path(path) {
+        DRIVE_ROOT_INITIAL_MAX_DEPTH
+    } else {
+        DEFAULT_INITIAL_MAX_DEPTH
+    }
+}
+
+fn dir_has_any_entry(dir: &Path) -> bool {
+    match fs::read_dir(dir) {
+        Ok(mut entries) => entries.any(|entry_res| match entry_res {
+            Ok(entry) => {
+                let name = entry.file_name().to_string_lossy().to_string();
+                !is_ignored_dir_name(&name)
+            }
+            Err(_) => false,
+        }),
+        Err(_) => false,
+    }
+}
+
 fn walk_directory_internal(
     base: &Path,
     current: &Path,
     depth: usize,
     max_depth: usize,
+    max_files: usize,
     results: &mut Vec<VaultFileItem>,
 ) {
-    if depth > max_depth {
+    if depth > max_depth || results.len() >= max_files {
         return;
     }
 
@@ -85,29 +143,58 @@ fn walk_directory_internal(
     };
 
     for entry in entries.flatten() {
+        if results.len() >= max_files {
+            break;
+        }
+
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(_) => continue,
+        };
+
+        // 跨平台跳過符號連結，防止循環連結造成無窮遞迴
+        if ft.is_symlink() {
+            continue;
+        }
+
         let path = entry.path();
         let file_name = entry.file_name().to_string_lossy().to_string();
 
-        // 跨平台跳過符號連結，防止循環連結造成無窮遞迴
-        if let Ok(ft) = entry.file_type() {
-            if ft.is_symlink() {
+        if ft.is_dir() {
+            if is_ignored_dir_name(&file_name) {
                 continue;
             }
-        }
 
-        if path.is_dir() {
-            if IGNORED_DIRS.contains(&file_name.as_str()) || file_name.starts_with('.') {
-                continue;
+            if depth >= max_depth || results.len() >= max_files {
+                // 達到深度或數量上限時，若該資料夾非空，保留截斷佔位節點供前端動態展開
+                if dir_has_any_entry(&path) {
+                    let rel_path = path
+                        .strip_prefix(base)
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_else(|_| file_name.clone());
+
+                    results.push(VaultFileItem {
+                        path: path.to_string_lossy().to_string(),
+                        name: file_name,
+                        rel_path,
+                        size: 0,
+                        modified: 0,
+                        preview: String::new(),
+                        extension: String::new(),
+                        is_truncated_dir: true,
+                    });
+                }
+            } else {
+                walk_directory_internal(base, &path, depth + 1, max_depth, max_files, results);
             }
-            walk_directory_internal(base, &path, depth + 1, max_depth, results);
-        } else if path.is_file() {
+        } else if ft.is_file() {
             let ext = path
                 .extension()
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_lowercase();
 
-            // 若沒有副檔名或在允許副檔名清單中
+            // 若沒有副檔名或在允許副檔名清單中，通過後才查詢 metadata 以減少系統呼叫
             if ext.is_empty() || ALLOWED_EXTENSIONS.contains(&ext.as_str()) {
                 let metadata = match entry.metadata() {
                     Ok(m) => m,
@@ -138,6 +225,7 @@ fn walk_directory_internal(
                     modified,
                     preview,
                     extension: ext,
+                    is_truncated_dir: false,
                 });
             }
         }
@@ -162,13 +250,67 @@ async fn scan_vault_folder(folder_path: String) -> Result<Vec<VaultFileItem>, St
         }
 
         let mut results = Vec::new();
-        walk_directory_internal(&base_path, &base_path, 0, 7, &mut results);
+        let max_depth = resolve_initial_max_depth(&base_path);
+        walk_directory_internal(
+            &base_path,
+            &base_path,
+            0,
+            max_depth,
+            INITIAL_SCAN_MAX_FILES,
+            &mut results,
+        );
         // 依修改時間降冪排列（最近修改的排前面）
         results.sort_by(|a, b| b.modified.cmp(&a.modified));
         Ok(results)
     })
     .await
     .map_err(|e| format!("背景掃描工作失敗: {}", e))?
+}
+
+/// 瀏覽器展開超過深度的資料夾時，進行局部補掃（往下掃描固定層數）
+#[tauri::command]
+async fn scan_vault_subfolder(
+    folder_path: String,
+    cave_root_path: Option<String>,
+) -> Result<Vec<VaultFileItem>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let target_path = PathBuf::from(&folder_path);
+        if !target_path.exists() || !target_path.is_dir() {
+            return Err("指定的子資料夾不存在或並非目錄".to_string());
+        }
+
+        let base_path = match cave_root_path {
+            Some(ref root) if !root.is_empty() => {
+                let root_norm = normalize_path_str(root);
+                let target_norm = normalize_path_str(&folder_path);
+                if is_sub_or_same_path(&root_norm, &target_norm) {
+                    let safe_root = if root_norm.len() == 2 && root_norm.ends_with(':') {
+                        format!("{}/", root_norm)
+                    } else {
+                        root_norm
+                    };
+                    PathBuf::from(safe_root)
+                } else {
+                    target_path.clone()
+                }
+            }
+            _ => target_path.clone(),
+        };
+
+        let mut results = Vec::new();
+        walk_directory_internal(
+            &base_path,
+            &target_path,
+            0,
+            SUBFOLDER_EXPAND_MAX_DEPTH,
+            SUBFOLDER_SCAN_MAX_FILES,
+            &mut results,
+        );
+        results.sort_by(|a, b| b.modified.cmp(&a.modified));
+        Ok(results)
+    })
+    .await
+    .map_err(|e| format!("局部子資料夾掃描失敗: {}", e))?
 }
 
 /// 標準化路徑字串：統一轉為正斜線、去除尾部斜線，並將 Windows 磁碟機代號轉為小寫
@@ -283,7 +425,15 @@ async fn scan_multiple_vault_folders(
             };
             let base_path = PathBuf::from(&safe_root);
             let mut results = Vec::new();
-            walk_directory_internal(&base_path, &base_path, 0, 7, &mut results);
+            let max_depth = resolve_initial_max_depth(&base_path);
+            walk_directory_internal(
+                &base_path,
+                &base_path,
+                0,
+                max_depth,
+                INITIAL_SCAN_MAX_FILES,
+                &mut results,
+            );
             root_scanned_files.insert(root_norm.clone(), results);
         }
 
@@ -321,6 +471,7 @@ async fn scan_multiple_vault_folders(
                         modified: file.modified,
                         preview: file.preview.clone(),
                         extension: file.extension.clone(),
+                        is_truncated_dir: file.is_truncated_dir,
                     });
                 }
             }
@@ -1277,6 +1428,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             pick_vault_folder,
             scan_vault_folder,
+            scan_vault_subfolder,
             scan_multiple_vault_folders,
             read_vault_file,
             write_vault_file,
@@ -1514,6 +1666,48 @@ mod tests {
         let parent_utf8 = "d:/Documents/1234567"; // 19 bytes
         let child_utf8 = "d:/Documents/123456擷取/note.md"; // 18..21 為「擷」
         assert!(!is_sub_or_same_path(parent_utf8, child_utf8));
+    }
+
+    #[test]
+    fn test_drive_root_and_ignored_dirs() {
+        assert!(is_drive_root_path(Path::new("D:\\")));
+        assert!(is_drive_root_path(Path::new("c:/")));
+        assert!(!is_drive_root_path(Path::new("D:\\Notes")));
+        assert_eq!(resolve_initial_max_depth(Path::new("D:\\")), DRIVE_ROOT_INITIAL_MAX_DEPTH);
+        assert_eq!(resolve_initial_max_depth(Path::new("D:\\Notes")), DEFAULT_INITIAL_MAX_DEPTH);
+
+        assert!(is_ignored_dir_name("Windows"));
+        assert!(is_ignored_dir_name("$RECYCLE.BIN"));
+        assert!(is_ignored_dir_name("AppData"));
+        assert!(is_ignored_dir_name(".git"));
+        assert!(!is_ignored_dir_name("Notes"));
+    }
+
+    #[test]
+    fn test_walk_directory_marks_truncated_dirs() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "bamboo_saga_walk_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let level1 = temp_root.join("L1");
+        let level2 = level1.join("L2");
+        let level3 = level2.join("L3");
+        let _ = fs::create_dir_all(&level3);
+        let _ = fs::write(level1.join("a.md"), "hello");
+        let _ = fs::write(level3.join("deep.md"), "deep");
+
+        let mut results = Vec::new();
+        walk_directory_internal(&temp_root, &temp_root, 0, 1, 100, &mut results);
+
+        // max_depth = 1 時，L1 (depth 1) 下的 a.md 會被掃描，L2 (depth >= 1) 因內含 L3 而被標記為 truncated dir
+        assert!(results.iter().any(|item| !item.is_truncated_dir && item.name == "a.md"));
+        assert!(results.iter().any(|item| item.is_truncated_dir && item.name == "L2"));
+        assert!(!results.iter().any(|item| item.name == "deep.md"));
+
+        let _ = fs::remove_dir_all(&temp_root);
     }
 }
 

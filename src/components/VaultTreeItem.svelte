@@ -12,6 +12,7 @@
     aiRecommendedPath?: string;
     openedFilePaths?: string[];
     expandedPaths?: Set<string>;
+    loadingFolderPaths?: Set<string>;
     onSelectNode: (node: VaultTreeNode) => void;
     onOpenNode: (node: VaultTreeNode) => void;
     onToggleFolder?: (node: VaultTreeNode) => void;
@@ -28,6 +29,7 @@
     aiRecommendedPath = "",
     openedFilePaths = [],
     expandedPaths = new Set<string>(),
+    loadingFolderPaths = new Set<string>(),
     onSelectNode,
     onOpenNode,
     onToggleFolder,
@@ -50,6 +52,10 @@
     if (isAiTarget) return true;
     return false;
   });
+
+  const isFolderLoading = $derived(
+    node.isFolder && loadingFolderPaths.has(node.path),
+  );
 
   const isOpened = $derived(
     !node.isFolder && openedFilePaths.includes(node.path),
@@ -114,9 +120,15 @@
         type="button"
         class="folder-toggle-btn {isExpanded ? 'expanded' : ''}"
         onclick={toggleExpand}
-        title={isExpanded ? "收合子閣" : "展開子閣"}
+        title={isFolderLoading
+          ? "正在載入深層目錄..."
+          : node.needsDynamicLoad
+            ? "展開以動態載入深層檔案"
+            : isExpanded
+              ? "收合子閣"
+              : "展開子閣"}
       >
-        <span class="arrow-icon">▸</span>
+        <span class="arrow-icon">{isFolderLoading ? "⋯" : "▸"}</span>
       </button>
       <span class="node-glyph folder-glyph {isExpanded ? 'open' : ''}">
         {isExpanded ? "◫" : "▢"}
@@ -206,6 +218,7 @@
           {aiRecommendedPath}
           {openedFilePaths}
           {expandedPaths}
+          {loadingFolderPaths}
           {onSelectNode}
           {onOpenNode}
           {onToggleFolder}

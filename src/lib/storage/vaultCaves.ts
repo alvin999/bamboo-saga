@@ -131,7 +131,7 @@ export function extractDirectorySkeleton(
 
   // 1. 從所有掃描到的實體檔案絕對路徑提取各層目錄
   for (const file of files) {
-    if (!file.path) continue;
+    if (!file.path || file.is_truncated_dir) continue;
     const norm = normalizePath(file.path);
     const lastSlash = norm.lastIndexOf('/');
     if (lastSlash > 0) {
@@ -307,7 +307,7 @@ export function buildCaveTree(files: VaultFileEntry[], cave: VaultCave): VaultTr
       const isLast = i === segments.length - 1;
       accumulatedPath = `${accumulatedPath}/${seg}`.replace(/\/+/g, '/');
 
-      if (isLast) {
+      if (isLast && !file.is_truncated_dir) {
         // 檔案節點
         current.children = current.children || [];
         current.children.push({
@@ -324,21 +324,27 @@ export function buildCaveTree(files: VaultFileEntry[], cave: VaultCave): VaultTr
           cavePath: cave.path,
         });
       } else {
-        // 中間目錄節點
+        // 中間目錄節點，或被深度截斷的資料夾佔位節點
         current.children = current.children || [];
         let folderNode = current.children.find((c) => c.isFolder && c.name === seg);
         if (!folderNode) {
+          const folderPath = isLast && file.is_truncated_dir ? file.path : accumulatedPath;
           folderNode = {
-            id: accumulatedPath,
+            id: folderPath,
             name: seg,
-            path: accumulatedPath,
+            path: folderPath,
             rel_path: segments.slice(0, i + 1).join('/'),
             isFolder: true,
             children: [],
             caveName: cave.name,
             cavePath: cave.path,
+            needsDynamicLoad: isLast && Boolean(file.is_truncated_dir),
           };
           current.children.push(folderNode);
+        } else if (isLast && file.is_truncated_dir) {
+          folderNode.path = file.path;
+          folderNode.id = file.path;
+          folderNode.needsDynamicLoad = true;
         }
         current = folderNode;
       }

@@ -52,6 +52,7 @@
     onRemoveRecentFolder?: (folderPath: string) => void;
     onRefreshFolder: () => void;
     onRefreshAllCaves?: (force?: boolean) => void;
+    onLoadSubfolder?: (folderPath: string, caveRootPath?: string) => Promise<void>;
     onOpenVaultFile: (file: VaultFileEntry) => void;
     onOpenFuzzyModal: (initialMode?: "fuzzy" | "ai") => void;
     onClearRecent: () => void;
@@ -113,6 +114,7 @@
   let isHelpModalOpen = $state(false);
   let expandedPaths = $state<Set<string>>(new Set());
   let initializedRootPaths = new Set<string>();
+  let loadingFolderPaths = $state<Set<string>>(new Set());
   let focusedNodePath = $state<string>("");
   let yankToast = $state<string | null>(null);
   let yankToastTimer: number | null = null;
@@ -266,12 +268,32 @@
     }
   });
 
+  async function triggerDynamicSubfolderLoad(node: VaultTreeNode) {
+    if (!node.isFolder || !node.needsDynamicLoad || !onLoadSubfolder) return;
+    if (loadingFolderPaths.has(node.path)) return;
+
+    const nextLoading = new Set(loadingFolderPaths);
+    nextLoading.add(node.path);
+    loadingFolderPaths = nextLoading;
+
+    try {
+      await onLoadSubfolder(node.path, node.cavePath);
+    } finally {
+      const doneLoading = new Set(loadingFolderPaths);
+      doneLoading.delete(node.path);
+      loadingFolderPaths = doneLoading;
+    }
+  }
+
   function handleToggleFolder(node: VaultTreeNode) {
     const nextSet = new Set(expandedPaths);
     if (nextSet.has(node.path)) {
       nextSet.delete(node.path);
     } else {
       nextSet.add(node.path);
+      if (node.needsDynamicLoad) {
+        void triggerDynamicSubfolderLoad(node);
+      }
     }
     expandedPaths = nextSet;
   }
@@ -472,22 +494,25 @@
   }
 
   const currentCaveFiles = $derived.by(() => {
+    const filterFilesOnly = (list: VaultFileEntry[]) =>
+      list.filter((f) => !f.is_truncated_dir);
+
     if (selectedCavePath) {
-      return (
+      return filterFilesOnly(
         cavesFileCache[selectedCavePath] ||
-        (selectedCavePath === vaultFolderPath ? vaultFiles : [])
+          (selectedCavePath === vaultFolderPath ? vaultFiles : []),
       );
     }
     const fileMap = new Map<string, VaultFileEntry>();
     for (const fileList of Object.values(cavesFileCache)) {
       for (const f of fileList) {
-        if (!fileMap.has(f.path)) {
+        if (!f.is_truncated_dir && !fileMap.has(f.path)) {
           fileMap.set(f.path, f);
         }
       }
     }
     if (fileMap.size === 0) {
-      return vaultFiles;
+      return filterFilesOnly(vaultFiles);
     }
     return Array.from(fileMap.values()).sort(
       (a, b) => (b.modified || 0) - (a.modified || 0),
@@ -547,6 +572,9 @@
     const nextSet = new Set(expandedPaths);
     nextSet.add(folderNode.path);
     expandedPaths = nextSet;
+    if (folderNode.needsDynamicLoad) {
+      void triggerDynamicSubfolderLoad(folderNode);
+    }
     handleSelectNode(folderNode);
     scrollToNode(folderNode.path);
   }
@@ -1034,6 +1062,7 @@
                       .map((t) => t.filePath)
                       .filter(Boolean) as string[]}
                     {expandedPaths}
+                    {loadingFolderPaths}
                     onSelectNode={handleSelectNode}
                     onOpenNode={handleOpenNode}
                     onToggleFolder={handleToggleFolder}
