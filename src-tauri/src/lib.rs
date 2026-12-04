@@ -501,9 +501,30 @@ async fn scan_multiple_vault_folders(
     .map_err(|e| format!("批次背景掃描洞天失敗: {}", e))?
 }
 
+fn decode_text_bytes(bytes: &[u8]) -> String {
+    // 1. 優先檢查 BOM（UTF-8 / UTF-16LE / UTF-16BE）
+    if let Some((encoding, bom_len)) = encoding_rs::Encoding::for_bom(bytes) {
+        let (decoded, _, _) = encoding.decode(&bytes[bom_len..]);
+        return decoded.into_owned();
+    }
+
+    // 2. 若為合法 UTF-8，直接零拷貝轉換回傳
+    if let Ok(utf8_str) = std::str::from_utf8(bytes) {
+        return utf8_str.to_string();
+    }
+
+    // 3. 使用 chardetng 進行跨語系統計偵測（支援 Big5、GB18030、Shift_JIS、EUC-KR、Windows-125x 等）
+    let mut detector = chardetng::EncodingDetector::new();
+    detector.feed(bytes, true);
+    let encoding = detector.guess(None, true);
+    let (decoded, _, _) = encoding.decode(bytes);
+    decoded.into_owned()
+}
+
 #[tauri::command]
 fn read_vault_file(file_path: String) -> Result<String, String> {
-    fs::read_to_string(&file_path).map_err(|e| format!("無法讀取檔案 {}: {}", file_path, e))
+    let bytes = fs::read(&file_path).map_err(|e| format!("無法讀取檔案 {}: {}", file_path, e))?;
+    Ok(decode_text_bytes(&bytes))
 }
 
 #[tauri::command]
@@ -520,7 +541,8 @@ fn write_vault_file(
 
         // 3.6 防覆寫備份：若檔案已存在且內容不同，自動於 .bamboo_history/ 保留歷程快照
         if path.exists() && path.is_file() {
-            if let Ok(old_content) = fs::read_to_string(&path) {
+            if let Ok(old_bytes) = fs::read(&path) {
+                let old_content = decode_text_bytes(&old_bytes);
                 if old_content != content {
                     let history_dir = parent.join(".bamboo_history");
                     let _ = fs::create_dir_all(&history_dir);
@@ -1708,6 +1730,25 @@ mod tests {
         assert!(!results.iter().any(|item| item.name == "deep.md"));
 
         let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn test_decode_text_bytes_multilingual() {
+        // 1. UTF-8
+        assert_eq!(decode_text_bytes("藥品重複.sql".as_bytes()), "藥品重複.sql");
+
+        // 2. UTF-8 BOM
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice("SELECT 1;".as_bytes());
+        assert_eq!(decode_text_bytes(&utf8_bom), "SELECT 1;");
+
+        // 3. UTF-16LE BOM ("Hi")
+        let utf16_le = vec![0xFF, 0xFE, b'H', 0x00, b'i', 0x00];
+        assert_eq!(decode_text_bytes(&utf16_le), "Hi");
+
+        // 4. Big5 ("測試中文SQL語法")
+        let (big5_bytes, _, _) = encoding_rs::BIG5.encode("測試中文SQL語法");
+        assert_eq!(decode_text_bytes(&big5_bytes), "測試中文SQL語法");
     }
 }
 
